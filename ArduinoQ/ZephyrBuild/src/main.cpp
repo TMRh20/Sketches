@@ -24,6 +24,7 @@
 #include "RF24Mesh.h"
 #include <RF24Ethernet.h>
 #include "HTML.h"
+#include <zephyr/drivers/gpio.h>
 
 RF24 radio(7, 8);
 RF24Network network(radio);
@@ -55,8 +56,20 @@ EthernetServer server = EthernetServer(80);
 /**********************************************************/
 static unsigned short generate_tcp_stats();
 
+  // Same "Linux has booted" signal the stock Arduino loader waits for
+static void waitForLinux() {
+  static const struct gpio_dt_spec mpuBooted = GPIO_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), control_gpios, 0);
+  gpio_pin_configure_dt(&mpuBooted, GPIO_INPUT | GPIO_PULL_DOWN);
+  k_msleep(400);
+  while (gpio_pin_get_dt(&mpuBooted) == 0) {
+    k_msleep(100);
+  }
+  k_msleep(2000);  // margin for the router to start
+}
+
 void setup() {
 
+  waitForLinux();
   Bridge.begin();
   Serial.begin(115200);
   //while (!Serial) {}
