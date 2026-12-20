@@ -32,7 +32,7 @@ void setup() {
 
   //Setup for audio: Use 8-bit, mono WAV files @ 16kHz
   aaAudio.dacBitsPerSample = 16;    // 16-bit
-  aaAudio.setSampleRate(32000, 0); // 32khz, mono
+  aaAudio.setSampleRate(24000, 0); // 32khz, mono
 
   pinMode(6,OUTPUT); // For I2S output: Connected to SD pin of MAX98357A
   digitalWrite(6,HIGH);

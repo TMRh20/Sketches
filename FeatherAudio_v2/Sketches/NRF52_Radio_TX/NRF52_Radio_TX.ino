@@ -47,7 +47,7 @@ void setup() {
   aaAudio.begin(1,2);  //Setup aaAudio using PDM & I2S
   aaAudio.adcBitsPerSample = 16; // 16-bit samples input from PDM
   aaAudio.dacBitsPerSample = 16; // 16-bit samples output to I2S
-  aaAudio.setSampleRate(32000);  // 32kHz
+  aaAudio.setSampleRate(24000);  // 32kHz
   
   pinMode(6, OUTPUT);  //Connected to SD pin of MAX98357A
   digitalWrite(6,HIGH);
