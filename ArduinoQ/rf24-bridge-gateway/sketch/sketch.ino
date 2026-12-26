@@ -1,0 +1,207 @@
+// RF24 Bridge Gateway - MCU side
+// Runs the RF24Mesh master (node 0) and passes raw IP packets between
+// RF24Ethernet nodes and the Linux side over the Router Bridge. A Bridge
+// message is limited to 256 bytes, so packets cross it in parts of up to
+// BRIDGE_PART_SIZE bytes, each tagged with its offset and the packet's size:
+//   radio -> Linux : Bridge.notify("rf24_rx_part", part, offset, total)
+//   Linux -> radio : Bridge.call("rf24_tx_part", part, offset, total) -> bool
+
+#include <Arduino_RouterBridge.h>
+#include <RF24.h>
+#include <RF24Network.h>
+#include <RF24Mesh.h>
+#include <vector>
+
+// nRF24L01 control pins (SPI uses the default bus) - adjust to your wiring
+#define RF24_CE_PIN  7
+#define RF24_CSN_PIN 8
+
+// Mesh radio channel (0-125) - every RF24Ethernet node must use the same one
+#define RADIO_CHANNEL 60
+
+RF24 radio(RF24_CE_PIN, RF24_CSN_PIN);
+RF24Network network(radio);
+RF24Mesh mesh(radio, network);
+
+const uint16_t BRIDGE_PART_SIZE = 192;
+
+uint8_t txBuf[MAX_PAYLOAD_SIZE];
+uint16_t txLen = 0;
+
+// Throughput is reported every STATS_INTERVAL ms, the mesh address table
+// every ADDR_INTERVAL ms
+const uint32_t STATS_INTERVAL = 2000;
+const uint32_t ADDR_INTERVAL = 15000;
+uint32_t rxBytes = 0;  // radio -> Linux
+uint32_t txBytes = 0;  // Linux -> radio, delivered
+uint32_t lastStats = 0;
+uint32_t lastAddrPrint = 0;
+uint32_t rejectedNode0 = 0;  // Packets claiming to come from node 0, since boot
+
+void printStats() {
+  uint32_t now = millis();
+  float secs = (now - lastStats) / 1000.0;
+  if (secs <= 0) {
+    return;
+  }
+  Serial.print("Throughput  RX: ");
+  Serial.print(rxBytes / 1024.0 / secs, 2);
+  Serial.print(" KB/s  TX: ");
+  Serial.print(txBytes / 1024.0 / secs, 2);
+  Serial.print(" KB/s");
+  if (rejectedNode0 > 0) {
+    Serial.print("  rejected from node 0: ");
+    Serial.print(rejectedNode0);
+  }
+  Serial.println();
+  rxBytes = 0;
+  txBytes = 0;
+  lastStats = now;
+}
+
+void printAddresses() {
+  lastAddrPrint = millis();
+  Serial.print("Mesh addresses (");
+  Serial.print(mesh.addrListTop);
+  Serial.println(" nodes):");
+  for (uint8_t i = 0; i < mesh.addrListTop; i++) {
+    Serial.print("  node ");
+    Serial.print(mesh.addrList[i].nodeID);
+    if (mesh.addrList[i].address == 0) {
+      Serial.println(" -> de-allocated");
+    } else {
+      Serial.print(" -> 0");
+      Serial.println(mesh.addrList[i].address, OCT);
+    }
+  }
+}
+
+// Only these node IDs may join the mesh; any other node is de-allocated
+// right after DHCP, as in RF24Mesh_Example_Master
+const uint8_t AUTHORIZED_NODES[] = { 4, 62, 63, 64 };
+
+bool isAuthorized(uint8_t nodeID) {
+  for (uint8_t id : AUTHORIZED_NODES) {
+    if (id == nodeID) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void removeUnauthorizedNodes() {
+  for (uint8_t i = 0; i < mesh.addrListTop; i++) {
+    if (mesh.addrList[i].address != 0 && !isAuthorized(mesh.addrList[i].nodeID)) {
+      Serial.print("Node ");
+      Serial.print(mesh.addrList[i].nodeID);
+      Serial.println(" not authorized, de-allocated");
+      mesh.addrList[i].address = 0;
+    }
+  }
+}
+
+// Node 0 is this master, so nothing that arrives over the radio can come from
+// it: reject frames from mesh address 00, and IP packets whose source is node
+// ID 0 (10.1.3.0), before they reach Linux
+bool fromNodeZero(const RF24NetworkHeader &header, const uint8_t *pkt, uint16_t len) {
+  return header.from_node == 0 || (len >= 20 && (pkt[0] >> 4) == 4 && pkt[15] == 0);
+}
+
+// The destination node is the last octet of the IPv4 destination address,
+// resolved to an RF24Network address by the mesh.
+bool sendPacket(const uint8_t *pkt, uint16_t len) {
+  if ((pkt[0] >> 4) != 4) {
+    return false;
+  }
+  int16_t address = mesh.getAddress(pkt[19]);
+  // 0 is the master itself, or a de-allocated node
+  if (address <= 0) {
+    return false;
+  }
+  RF24NetworkHeader header(address, EXTERNAL_DATA_TYPE);
+  if (!network.write(header, pkt, len)) {
+    return false;
+  }
+  txBytes += len;
+  return true;
+}
+
+// Linux -> radio, one part at a time. Earlier parts answer true once stored;
+// the last one sends the packet and answers whether the radio delivered it.
+bool rf24TxPart(std::vector<uint8_t> part, uint16_t offset, uint16_t total) {
+  if (offset == 0) {
+    txLen = 0;
+  }
+  if (offset != txLen || total < 20 || total > MAX_PAYLOAD_SIZE || txLen + part.size() > total) {
+    txLen = 0;
+    return false;
+  }
+  memcpy(txBuf + txLen, part.data(), part.size());
+  txLen += part.size();
+  if (txLen < total) {
+    return true;
+  }
+  txLen = 0;
+  return sendPacket(txBuf, total);
+}
+
+// Polled by the Linux gateway, which attaches to the TUN only while this answers
+bool rf24Alive() {
+  return true;
+}
+
+void setup() {
+  Bridge.begin();
+  Serial.begin(115200);
+
+  radio.begin();
+  radio.setPALevel(RF24_PA_MIN,0);
+  mesh.setNodeID(0);
+  if (!mesh.begin(RADIO_CHANNEL)) {
+    Serial.println("RF24: radio not responding, check wiring");
+    while (true) {
+      delay(1000);
+    }
+  }
+  Serial.println("RF24: mesh master ready");
+
+  // provide_safe runs the handler in the loop() context, so the radio is
+  // never touched from two threads at once
+  Bridge.provide_safe("rf24_tx_part", rf24TxPart);
+  Bridge.provide("rf24_alive", rf24Alive);
+}
+
+void loop() {
+  // Like RF24Ethernet, external data is read from frag_ptr when update()
+  // reports it, rather than from the network queue
+  uint8_t type = mesh.update();
+  mesh.DHCP();
+  removeUnauthorizedNodes();
+
+  if (type == EXTERNAL_DATA_TYPE) {
+    const uint8_t *data = network.frag_ptr->message_buffer;
+    uint16_t size = network.frag_ptr->message_size;
+    if (fromNodeZero(network.frag_ptr->header, data, size)) {
+      rejectedNode0++;
+    } else {
+      rxBytes += size;
+      for (uint16_t offset = 0; offset < size; offset += BRIDGE_PART_SIZE) {
+        uint16_t n = size - offset < BRIDGE_PART_SIZE ? size - offset : BRIDGE_PART_SIZE;
+        Bridge.notify("rf24_rx_part", std::vector<uint8_t>(data + offset, data + offset + n), offset, size);
+      }
+    }
+  }
+
+  // Drop anything else addressed to the gateway
+  while (network.available()) {
+    RF24NetworkHeader header;
+    network.read(header, nullptr, 0);
+  }
+
+  if (millis() - lastAddrPrint >= ADDR_INTERVAL) {
+    printAddresses();
+  }
+  if (millis() - lastStats >= STATS_INTERVAL) {
+    printStats();
+  }
+}
