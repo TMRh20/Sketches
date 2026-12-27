@@ -40,9 +40,15 @@ FUNCTION_NOT_FOUND_ERR = 0xFE
 MAX_QUEUE = 64
 
 # A Bridge message is limited to 256 bytes on the MCU, so packets cross it in
-# parts of this size, tagged with their offset and the packet's total size.
-# Parts to the sketch go one at a time, each after the previous one is answered.
-BRIDGE_PART_SIZE = 192
+# parts of this size, tagged with their offset and the packet's total size
+# (BRIDGE_PART_SIZE in sketch.ino). The method names are short to leave room
+# for data: a 224-byte part comes to at most 246 bytes with its framing.
+BRIDGE_PART_SIZE = 224
+RX_METHOD = "rf24r"  # Sketch -> gateway notifications
+TX_METHOD = "rf24t"  # Gateway -> sketch requests
+# Parts sent to the sketch before the first one is answered, so the next part
+# is already waiting when the sketch has handled one. 1 waits for every answer.
+TX_WINDOW = 1
 TX_TIMEOUT = 5.0
 
 # Seconds between "rf24_alive" polls and before an unanswered one counts as missed;
@@ -99,10 +105,20 @@ def log_packet(direction, p):
         print(f"{direction} {src} > {dst} proto {proto} {len(p)} bytes", flush=True)
 
 
+class TxPacket:
+    """A packet on its way to the sketch, part by part."""
+
+    __slots__ = ("data", "offset", "failed")
+
+    def __init__(self, data):
+        self.data = data
+        self.offset = 0  # Of the next part to send
+        self.failed = False
+
+
 class RouterLink:
     """MessagePack-RPC client for the Arduino Router: packets arrive from the
-    sketch as "rf24_rx_part" notifications and go back to it as "rf24_tx_part"
-    requests."""
+    sketch as RX_METHOD notifications and go back to it as TX_METHOD requests."""
 
     def __init__(self, path):
         self.path = path
@@ -111,10 +127,9 @@ class RouterLink:
         self.rx = collections.deque()
         self.rx_part = bytearray()
         self.tx_queue = collections.deque()
-        self.tx_packet = None  # Packet whose parts are being sent
-        self.tx_offset = 0
-        self.tx_id = None  # Request id of the part awaiting its answer
-        self.tx_sent = 0.0
+        self.tx_packet = None  # TxPacket whose parts are being sent
+        # Request id -> (TxPacket, time sent) of the parts awaiting their answer
+        self.tx_inflight = collections.OrderedDict()
         self.tx_failures = 0
         self.tx_dropped = 0
         self.rx_dropped = 0
@@ -126,7 +141,7 @@ class RouterLink:
         self.miss_reason = ""
 
     def connect(self, timeout=5.0):
-        """Connects and registers "rf24_rx_part". Raises OSError on failure."""
+        """Connects and registers RX_METHOD. Raises OSError on failure."""
         self.close()
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(timeout)
@@ -134,7 +149,7 @@ class RouterLink:
             sock.connect(self.path)
             self.sock = sock
             self.unpacker = msgpack.Unpacker(raw=False)
-            register_id = self._send_request("$/register", ["rf24_rx_part"])
+            register_id = self._send_request("$/register", [RX_METHOD])
 
             deadline = time.monotonic() + timeout
             while True:
@@ -149,7 +164,7 @@ class RouterLink:
                         if error is not None and result is None:
                             code, text = (error + [None, None])[:2] if isinstance(error, list) else (None, error)
                             hint = " (another client already provides it)" if code == ROUTE_ALREADY_EXISTS_ERR else ""
-                            raise ConnectionError(f"$/register rf24_rx_part failed: {text}{hint}")
+                            raise ConnectionError(f"$/register {RX_METHOD} failed: {text}{hint}")
                         sock.settimeout(timeout)  # Sends stay bounded
                         return
                     self._handle(msg)
@@ -168,17 +183,19 @@ class RouterLink:
         self.rx_part.clear()
         self.tx_queue.clear()
         self.tx_packet = None
-        self.tx_id = None
+        self.tx_inflight.clear()
 
     def tick(self):
         """Housekeeping, to call at least once a second: polls the sketch and
-        gives up on a packet part that was never answered."""
+        gives up on packet parts that were never answered."""
         self.probe()
-        if self.tx_id is not None and time.monotonic() - self.tx_sent > TX_TIMEOUT:
-            self.tx_failures += 1
-            self.tx_packet = None
-            self.tx_id = None
-            self._pump()
+        if self.tx_inflight:
+            _, sent, _ = next(iter(self.tx_inflight.values()))
+            if time.monotonic() - sent > TX_TIMEOUT:
+                for packet, _, offset in self.tx_inflight.values():
+                    self._tx_failed(packet, offset, f"no answer within {TX_TIMEOUT:g}s")
+                self.tx_inflight.clear()
+                self._pump()
 
     def probe(self):
         """Polls the sketch's "rf24_alive"; the answers update self.alive."""
@@ -221,19 +238,35 @@ class RouterLink:
         self._pump()
 
     def _pump(self):
-        """Sends the next part, unless one is still awaiting its answer."""
-        if self.tx_id is not None:
-            return
-        if self.tx_packet is None:
-            if not self.tx_queue:
-                return
-            self.tx_packet = self.tx_queue.popleft()
-            self.tx_offset = 0
-        offset = self.tx_offset
-        part = self.tx_packet[offset:offset + BRIDGE_PART_SIZE]
-        self.tx_id = self._send_request("rf24_tx_part", [part, offset, len(self.tx_packet)])
-        self.tx_offset += len(part)
-        self.tx_sent = time.monotonic()
+        """Sends parts, of this packet and the next ones, until TX_WINDOW are awaiting their answer."""
+        while len(self.tx_inflight) < TX_WINDOW:
+            if self.tx_packet is None:
+                if not self.tx_queue:
+                    return
+                self.tx_packet = TxPacket(self.tx_queue.popleft())
+            packet = self.tx_packet
+            offset = packet.offset
+            part = packet.data[offset:offset + BRIDGE_PART_SIZE]
+            msgid = self._send_request(TX_METHOD, [part, offset, len(packet.data)])
+            self.tx_inflight[msgid] = (packet, time.monotonic(), offset)
+            packet.offset += len(part)
+            if packet.offset >= len(packet.data):
+                self.tx_packet = None  # All parts sent
+
+    def _tx_failed(self, packet, offset, reason):
+        """Counts a packet as failed once, logs why, and sends none of its remaining parts."""
+        if not packet.failed:
+            packet.failed = True
+            self.tx_failures += 1
+            p = packet.data
+            # A refused last part means the sketch found no mesh address for the
+            # destination or the radio did not deliver it; an earlier one, a part
+            # out of sequence
+            which = "last part" if offset + BRIDGE_PART_SIZE >= len(p) else f"part @{offset}"
+            print(f"tx failed: {ipaddress.IPv4Address(p[12:16])} > {ipaddress.IPv4Address(p[16:20])}"
+                  f" proto {p[9]} {len(p)} bytes, {which}: {reason}", file=sys.stderr, flush=True)
+        if self.tx_packet is packet:
+            self.tx_packet = None
 
     def _send_request(self, method, params):
         msgid = self.next_id
@@ -246,12 +279,12 @@ class RouterLink:
             return
         kind = msg[0]
         if kind == NOTIFICATION and len(msg) == 3:
-            if msg[1] == "rf24_rx_part" and isinstance(msg[2], list) and len(msg[2]) == 3:
+            if msg[1] == RX_METHOD and isinstance(msg[2], list) and len(msg[2]) == 3:
                 self._rx_part(*msg[2])
         elif kind == REQUEST and len(msg) == 4:
             # In case the sketch uses call instead of notify
             msgid, method, params = msg[1], msg[2], msg[3]
-            if method == "rf24_rx_part" and isinstance(params, list) and len(params) == 3:
+            if method == RX_METHOD and isinstance(params, list) and len(params) == 3:
                 self._rx_part(*params)
                 reply = [RESPONSE, msgid, None, True]
             else:
@@ -266,14 +299,11 @@ class RouterLink:
                     self.misses = 0
                 else:
                     self._miss(f"answered {error if error is not None else result!r}")
-            elif self.tx_id is not None and msg[1] == self.tx_id:
-                self.tx_id = None
+            elif msg[1] in self.tx_inflight:
+                packet, _, offset = self.tx_inflight.pop(msg[1])
                 if result is not True:
                     # The sketch refused a part, or the radio did not deliver the packet
-                    self.tx_failures += 1
-                    self.tx_packet = None
-                elif self.tx_offset >= len(self.tx_packet):
-                    self.tx_packet = None  # Delivered
+                    self._tx_failed(packet, offset, f"error {error!r}" if error is not None else f"answered {result!r}")
                 self._pump()
 
     def _rx_part(self, part, offset, total):
@@ -336,7 +366,7 @@ def main():
                     continue
                 router_sock = link.sock
                 sel.register(router_sock, selectors.EVENT_READ, "router")
-                print("Connected to the Arduino Router, rf24_rx_part registered", flush=True)
+                print(f"Connected to the Arduino Router, {RX_METHOD} registered", flush=True)
 
             try:
                 for key, _ in sel.select(timeout=1.0):

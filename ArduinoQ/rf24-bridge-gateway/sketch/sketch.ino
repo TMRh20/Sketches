@@ -3,8 +3,10 @@
 // RF24Ethernet nodes and the Linux side over the Router Bridge. A Bridge
 // message is limited to 256 bytes, so packets cross it in parts of up to
 // BRIDGE_PART_SIZE bytes, each tagged with its offset and the packet's size:
-//   radio -> Linux : Bridge.notify("rf24_rx_part", part, offset, total)
-//   Linux -> radio : Bridge.call("rf24_tx_part", part, offset, total) -> bool
+//   radio -> Linux : Bridge.notify("rf24r", part, offset, total)
+//   Linux -> radio : Bridge.call("rf24t", part, offset, total) -> bool
+// The names are kept short so more of each message is packet data: a part of
+// 224 bytes plus its MessagePack framing comes to at most 246 bytes.
 
 #include <Arduino_RouterBridge.h>
 #include <RF24.h>
@@ -18,12 +20,14 @@
 
 // Mesh radio channel (0-125) - every RF24Ethernet node must use the same one
 #define RADIO_CHANNEL 60
+#define RADIO_DATA_RATE RF24_1MBPS
+#define RADIO_PA_LEVEL RF24_PA_MIN
 
 RF24 radio(RF24_CE_PIN, RF24_CSN_PIN);
 RF24Network network(radio);
 RF24Mesh mesh(radio, network);
 
-const uint16_t BRIDGE_PART_SIZE = 192;
+const uint16_t BRIDGE_PART_SIZE = 224;
 
 uint8_t txBuf[MAX_PAYLOAD_SIZE];
 uint16_t txLen = 0;
@@ -126,8 +130,10 @@ bool sendPacket(const uint8_t *pkt, uint16_t len) {
   return true;
 }
 
-// Linux -> radio, one part at a time. Earlier parts answer true once stored;
+// Linux -> radio, one part per call. Earlier parts answer true once stored;
 // the last one sends the packet and answers whether the radio delivered it.
+// The gateway keeps a couple of calls in flight; provide_safe runs them in
+// order, and a part out of sequence drops the packet.
 bool rf24TxPart(std::vector<uint8_t> part, uint16_t offset, uint16_t total) {
   if (offset == 0) {
     txLen = 0;
@@ -155,9 +161,9 @@ void setup() {
   Serial.begin(115200);
 
   radio.begin();
-  radio.setPALevel(RF24_PA_MIN,0);
+  radio.setPALevel(RADIO_PA_LEVEL, 1);
   mesh.setNodeID(0);
-  if (!mesh.begin(RADIO_CHANNEL)) {
+  if (!mesh.begin(RADIO_CHANNEL, RADIO_DATA_RATE)) {
     Serial.println("RF24: radio not responding, check wiring");
     while (true) {
       delay(1000);
@@ -167,7 +173,7 @@ void setup() {
 
   // provide_safe runs the handler in the loop() context, so the radio is
   // never touched from two threads at once
-  Bridge.provide_safe("rf24_tx_part", rf24TxPart);
+  Bridge.provide_safe("rf24t", rf24TxPart);
   Bridge.provide("rf24_alive", rf24Alive);
 }
 
@@ -187,7 +193,7 @@ void loop() {
       rxBytes += size;
       for (uint16_t offset = 0; offset < size; offset += BRIDGE_PART_SIZE) {
         uint16_t n = size - offset < BRIDGE_PART_SIZE ? size - offset : BRIDGE_PART_SIZE;
-        Bridge.notify("rf24_rx_part", std::vector<uint8_t>(data + offset, data + offset + n), offset, size);
+        Bridge.notify("rf24r",std::vector<uint8_t>(data + offset, data + offset + n), offset, size);
       }
     }
   }

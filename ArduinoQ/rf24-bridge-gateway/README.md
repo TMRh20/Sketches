@@ -8,7 +8,7 @@ MCU-side nRF24 radio modem: RF24Mesh master that passes raw IP packets between R
 
 - **Sketch (MCU):** runs the RF24Mesh master (node 0) and hands out mesh addresses. IP packets from RF24Ethernet nodes go to Linux, and packets from Linux go to the node whose ID is the last octet of the destination IP (`10.1.3.4` → node 4).
 - **Gateway (`gateway/rf24_bridge_gateway.py`, Linux):** connects a TUN interface (`tun_nrf24`) to the sketch through the Arduino Router. It runs on the board itself, as a normal user without root. It can't run as the app's Python, because app containers have their own network namespace.
-- A Bridge message is limited to 256 bytes on the MCU, so packets cross it in parts of up to 192 bytes (`rf24_tx_part` / `rf24_rx_part`) and are reassembled on the other side. That allows the standard 1500-byte MTU.
+- A Bridge message is limited to 256 bytes on the MCU, so packets cross it in parts of up to 224 bytes (`rf24t` / `rf24r`) and are reassembled on the other side. That allows the standard 1500-byte MTU. The gateway keeps two parts in flight to the sketch (`TX_WINDOW`), so the sketch doesn't wait for each answer to make the round trip before the next part arrives.
 - The gateway follows the app. It polls the sketch (`rf24_alive`), attaches to the TUN when the app starts, and lets go when the app stops.
 
 ## Using it from App Lab
