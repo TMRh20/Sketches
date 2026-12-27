@@ -1,0 +1,12 @@
+profiles:
+  default:
+    fqbn: 
+    platforms:
+      - platform: arduino:zephyr
+    libraries:
+      - dependency: RF24 (1.6.2)
+      - RF24Mesh (2.1.2)
+      - dependency: RF24Network (2.3.1)
+      - dependency: nrf_to_nrf (1.7.5)
+
+default_profile: default

@@ -1,0 +1,6 @@
+name: "RF24 Bridge Gateway - WebUI"
+description: "MCU-side nRF24 radio modem: RF24Mesh master that passes raw IP packets between RF24Ethernet nodes and a Linux TUN gateway over the Bridge."
+ports: []
+bricks:
+- arduino:web_ui
+icon: 📡

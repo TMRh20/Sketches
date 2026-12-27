@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RF24 Gateway</title>
+<style>
+  body { margin: 0; padding: 16px; background: #10161c; color: #d8e1e8; font: 14px/1.4 ui-monospace, Consolas, monospace; }
+  h1 { font-size: 18px; margin: 0 0 12px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
+  .panel { border: 1px solid #2c3a46; border-radius: 6px; padding: 10px 12px; background: #161f27; }
+  .panel h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: #7fb4d6; margin: 0 0 8px; }
+  table { width: 100%; border-collapse: collapse; }
+  td, th { padding: 2px 6px 2px 0; text-align: left; vertical-align: top; }
+  th { color: #8a9aa8; font-weight: normal; }
+  td.k { color: #8a9aa8; width: 45%; }
+  .ok { color: #5fd38d; } .bad { color: #ff6b6b; } .warn { color: #e6c35c; }
+  #updated { color: #8a9aa8; font-size: 12px; margin-bottom: 12px; }
+  #topoPanel { cursor: pointer; }
+  #topoPanel h2 span { color: #8a9aa8; text-transform: none; letter-spacing: 0; font-weight: normal; }
+  #topoPanel.expanded { grid-column: 1 / -1; }
+  #topo svg { display: block; width: 100%; height: auto; max-height: 180px; }
+  #topoPanel.expanded #topo svg { max-height: 70vh; }
+  #topo svg text { font: 12px ui-monospace, Consolas, monospace; fill: #d8e1e8; text-anchor: middle; }
+  #topo svg text.sub { fill: #8a9aa8; font-size: 11px; }
+</style>
+</head>
+<body>
+<h1>📡 RF24 Bridge Gateway</h1>
+<div id="updated">Connecting…</div>
+<div class="grid">
+  <div class="panel"><h2>Interface</h2><table id="iface"></table></div>
+  <div class="panel"><h2>Radio</h2><table id="radio"></table></div>
+  <div class="panel"><h2>Traffic</h2><table id="traffic"></table></div>
+  <div class="panel"><h2>Mesh address list</h2><table id="mesh"></table></div>
+  <div class="panel"><h2>Active connections</h2><table id="conns"></table></div>
+  <div class="panel" id="topoPanel" title="Click to enlarge"><h2>Mesh topology <span id="topoHint">(click to enlarge)</span></h2><div id="topo"></div></div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const esc = v => String(v ?? "–").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const rows = (pairs) => pairs.map(([k, v, cls]) => `<tr><td class="k">${esc(k)}</td><td class="${cls || ""}">${esc(v)}</td></tr>`).join("");
+const bytes = n => n == null ? null : n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(2)} MB`;
+const dur = s => s == null ? null : `${Math.floor(s / 3600)}h ${Math.floor(s / 60) % 60}m ${s % 60}s`;
+const yes = (b, t, f) => [b ? t : f, b ? "ok" : "bad"];
+
+// RF24Network addresses are octal, one digit per hop: a node's parent is its
+// address without the most significant digit (021 -> 01 -> 00, the master)
+// [outline, fill] per mesh level, as in RF24Gateway: master red, then level 1
+// green, 2 yellow, 3 teal, 4 magenta
+const LEVEL_COLORS = [
+  ["#ff6b6b", "#4a1f1f"],
+  ["#5fd38d", "#1d3a2a"],
+  ["#e6c35c", "#3d3418"],
+  ["#3fc8c8", "#163b3d"],
+  ["#d96bd9", "#3a1d3a"],
+];
+
+function renderTopology(nodes) {
+  const tree = { key: "", label: "Master", sub: "00", children: [] };
+  const byKey = { "": tree };
+  const active = nodes.filter(n => n.address !== "00")
+    .map(n => ({ key: n.address.replace(/^0+/, ""), label: `Node ${n.id}`, sub: `0${n.address.replace(/^0+/, "")}`, children: [] }))
+    .sort((a, b) => a.key.length - b.key.length);
+  for (const n of active) {
+    byKey[n.key] = n;
+    // Attach to the nearest ancestor that is in the list
+    let p = n.key.slice(1);
+    while (!(p in byKey)) p = p.slice(1);
+    byKey[p].children.push(n);
+  }
+
+  const W = 90, H = 70, R = 22;
+  let leaves = 0, depth = 0;
+  (function place(n, level) {
+    depth = Math.max(depth, level);
+    n.y = level * H + R + 4;
+    if (!n.children.length) { n.x = leaves++ * W + W / 2; return; }
+    n.children.forEach(c => place(c, level + 1));
+    n.x = (n.children[0].x + n.children[n.children.length - 1].x) / 2;
+  })(tree, 0);
+
+  let lines = "", circles = "";
+  (function draw(n) {
+    for (const c of n.children) {
+      lines += `<line x1="${n.x}" y1="${n.y}" x2="${c.x}" y2="${c.y}" stroke="#2c3a46" stroke-width="2"/>`;
+      draw(c);
+    }
+    const [stroke, fill] = LEVEL_COLORS[Math.min(n.key.length, LEVEL_COLORS.length - 1)];
+    circles += `<circle cx="${n.x}" cy="${n.y}" r="${R}" fill="${fill}" stroke="${stroke}" stroke-width="2"/>`
+             + `<text x="${n.x}" y="${n.y - 2}">${esc(n.label.replace("Node ", ""))}</text>`
+             + `<text class="sub" x="${n.x}" y="${n.y + 11}">${esc(n.sub)}</text>`;
+  })(tree);
+
+  const w = Math.max(leaves, 1) * W, h = (depth + 1) * H;
+  $("topo").innerHTML = (active.length ? "" : `<div>No nodes connected</div>`)
+    + `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="xMidYMin meet">${lines}${circles}</svg>`;
+}
+
+$("topoPanel").addEventListener("click", () => {
+  const big = $("topoPanel").classList.toggle("expanded");
+  $("topoHint").textContent = big ? "(click to shrink)" : "(click to enlarge)";
+  $("topoPanel").title = big ? "Click to shrink" : "Click to enlarge";
+});
+
+function render(d) {
+  const s = d.sketch, g = d.gateway, i = g && g.interface;
+  $("updated").textContent = "Updated " + new Date(d.time * 1000).toLocaleTimeString();
+
+  if (i) {
+    const [att, attCls] = yes(g.attached, "attached", "detached");
+    $("iface").innerHTML = rows([
+      ["Name", i.name], ["IP address", i.address], ["Netmask", i.netmask], ["MTU", i.mtu],
+      ["State", i.operstate, i.carrier ? "ok" : "warn"], ["Gateway", att, attCls],
+      ["RX", `${bytes(i.rx_bytes)} / ${i.rx_packets} pkts`], ["TX", `${bytes(i.tx_bytes)} / ${i.tx_packets} pkts`],
+      ["Errors RX/TX", `${i.rx_errors} / ${i.tx_errors}`], ["Dropped RX/TX", `${i.rx_dropped} / ${i.tx_dropped}`],
+      ["Gateway uptime", dur(g.uptime)],
+    ]);
+  } else {
+    $("iface").innerHTML = rows([["Gateway service", "no answer", "bad"], ["Detail", d.gatewayError]]);
+  }
+
+  if (s) {
+    const [chip, chipCls] = yes(s.chip, "connected", "not responding");
+    $("radio").innerHTML = rows([
+      ["Chip", chip, chipCls], ["Channel", s.channel], ["Data rate", s.dataRate], ["PA level", s.paLevel],
+      ["Node ID", "0 (master)"], ["Authorized nodes", s.authorized.join(", ")], ["Sketch uptime", dur(s.uptime)],
+    ]);
+    $("mesh").innerHTML = "<tr><th>Node ID</th><th>Address</th><th>IP</th></tr>" + (s.nodes.length
+      ? s.nodes.map(n => {
+          const off = n.address === "00";
+          const color = LEVEL_COLORS[Math.min(n.address.replace(/^0+/, "").length, LEVEL_COLORS.length - 1)][0];
+          return off
+            ? `<tr style="color:#8a9aa8"><td>${n.id}</td><td>de-allocated</td><td>10.1.3.${n.id}</td></tr>`
+            : `<tr style="color:${color}"><td>${n.id}</td><td>${esc(n.address)}</td><td>10.1.3.${n.id}</td></tr>`;
+        }).join("")
+      : `<tr><td colspan="3">No nodes</td></tr>`);
+    renderTopology(s.nodes);
+  } else {
+    $("topo").innerHTML = "";
+    $("radio").innerHTML = rows([["Sketch", "no answer", "bad"], ["Detail", d.sketchError]]);
+    $("mesh").innerHTML = "";
+  }
+
+  const t = [];
+  if (s) t.push(["Throughput RX", `${s.rxRate.toFixed(2)} KB/s`], ["Throughput TX", `${s.txRate.toFixed(2)} KB/s`],
+                ["Radio RX", `${bytes(s.rxBytes)} / ${s.rxPackets} pkts`], ["Radio TX", `${bytes(s.txBytes)} / ${s.txPackets} pkts`],
+                ["Radio TX failed", s.txFailed, s.txFailed ? "warn" : ""], ["Rejected from node 0", s.rejectedNode0, s.rejectedNode0 ? "warn" : ""],
+                ["RX packets (user)", s.userPacketsRx],
+                ["Network overruns", s.networkOverruns, s.networkOverruns ? "warn" : ""],
+                ["Network corruption", s.networkCorruption, s.networkCorruption ? "warn" : ""]);
+  if (g) t.push(["Gateway TX failures", g.txFailures, g.txFailures ? "warn" : ""], ["RX dropped", g.rxDropped, g.rxDropped ? "warn" : ""],
+                ["TX queue full", g.txQueueFull, g.txQueueFull ? "warn" : ""], ["TX queued", g.txQueued]);
+  $("traffic").innerHTML = rows(t);
+
+  // One list: the board's own sockets with mesh nodes, then flows between mesh
+  // nodes and hosts outside the mesh, which the gateway follows in the packets
+  // it passes (an arrow shows which side started them)
+  const stateCls = s => s === "ESTABLISHED" ? "ok" : !s || s === "CLOSED" ? "" : "warn";
+  const conns = (g ? g.connections : []).map(x => ({ proto: x.proto, node: x.remote, dir: "", other: `${x.local} (board)`, state: x.state }))
+    .concat((g && g.remoteConnections || []).map(x => ({ proto: x.proto, node: x.node, dir: x.outbound ? "→" : "←", other: x.remote,
+      state: x.state, traffic: `${bytes(x.bytes)} / ${x.packets}`, idle: `${x.idle}s` })));
+  $("conns").innerHTML = "<tr><th>Proto</th><th>Node</th><th></th><th>Other end</th><th>State</th><th>Traffic</th><th>Idle</th></tr>" + (conns.length
+    ? conns.map(x => `<tr><td>${esc(x.proto)}</td><td>${esc(x.node)}</td><td>${x.dir}</td><td>${esc(x.other)}</td>`
+        + `<td class="${stateCls(x.state)}">${esc(x.state || "–")}</td><td>${esc(x.traffic)}</td><td>${esc(x.idle)}</td></tr>`).join("")
+    : `<tr><td colspan="7">${g ? "None" : "–"}</td></tr>`);
+}
+
+async function refresh() {
+  try {
+    const r = await fetch("status", { cache: "no-store" });
+    render(await r.json());
+  } catch (e) {
+    $("updated").innerHTML = `<span class="bad">App not reachable</span>`;
+  }
+}
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>
