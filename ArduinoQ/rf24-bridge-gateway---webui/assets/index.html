@@ -9,6 +9,7 @@
   h1 { font-size: 18px; margin: 0 0 12px; }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
   .panel { border: 1px solid #2c3a46; border-radius: 6px; padding: 10px 12px; background: #161f27; }
+  .panel.wide { grid-column: 1 / -1; }
   .panel h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: #7fb4d6; margin: 0 0 8px; }
   table { width: 100%; border-collapse: collapse; }
   td, th { padding: 2px 6px 2px 0; text-align: left; vertical-align: top; }
@@ -33,7 +34,7 @@
   <div class="panel"><h2>Radio</h2><table id="radio"></table></div>
   <div class="panel"><h2>Traffic</h2><table id="traffic"></table></div>
   <div class="panel"><h2>Mesh address list</h2><table id="mesh"></table></div>
-  <div class="panel"><h2>Active connections</h2><table id="conns"></table></div>
+  <div class="panel wide"><h2>Active connections</h2><table id="conns"></table></div>
   <div class="panel" id="topoPanel" title="Click to enlarge"><h2>Mesh topology <span id="topoHint">(click to enlarge)</span></h2><div id="topo"></div></div>
 </div>
 <script>
