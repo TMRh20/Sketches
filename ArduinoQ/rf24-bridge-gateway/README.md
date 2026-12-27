@@ -43,22 +43,27 @@ sudo usermod -aG arduino-router arduino
 
 ### 2. Create the TUN interface and the firewall
 
-The mesh only gets to reach an MQTT broker on the board (`10.1.3.1:1883`) and ping it. There is no NAT, so the nodes have no access to the wider network.
+The mesh only gets to reach an MQTT broker (port 1883), either on the board (`10.1.3.1:1883`) or in a container. Everything else from `tun_nrf24` is dropped, including ping and any other app's web UI. There is no NAT, so the nodes have no access to the wider network.
 
 Save the firewall rules as `/usr/local/sbin/rf24-firewall.sh` and make the file executable (`sudo chmod 755 /usr/local/sbin/rf24-firewall.sh`):
 
 ```sh
 #!/bin/sh
+# Mesh -> board itself
 /usr/sbin/iptables -N RF24-IN
 /usr/sbin/iptables -A RF24-IN -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 /usr/sbin/iptables -A RF24-IN -p tcp -m tcp --dport 1883 -j ACCEPT
-/usr/sbin/iptables -A RF24-IN -p icmp -j ACCEPT
 /usr/sbin/iptables -A RF24-IN -j DROP
-/usr/sbin/iptables -I DOCKER-USER -i tun_nrf24 -j ACCEPT
 /usr/sbin/iptables -I INPUT -i tun_nrf24 -j RF24-IN
+# Mesh -> containers (Docker's published ports)
+/usr/sbin/iptables -N RF24-FWD
+/usr/sbin/iptables -A RF24-FWD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+/usr/sbin/iptables -A RF24-FWD -p tcp -m conntrack --ctorigdstport 1883 -j ACCEPT
+/usr/sbin/iptables -A RF24-FWD -j DROP
+/usr/sbin/iptables -I DOCKER-USER -i tun_nrf24 -j RF24-FWD
 ```
 
-The `RF24-IN` chain handles traffic from the mesh to the board itself. It accepts replies to traffic the board starts, new MQTT connections, and ping, and it drops everything else. The `DOCKER-USER` rule lets mesh traffic past Docker's `FORWARD` policy (`DROP`), so the nodes can reach brokers running in containers.
+The `RF24-IN` chain handles traffic from the mesh to the board itself, and `RF24-FWD` handles traffic from the mesh to containers, such as app web UIs or a broker running in Docker. Both accept replies to traffic the board starts, so pinging a node from the board still works, and new MQTT connections. They drop everything else. `RF24-FWD` matches the port the node asked for (`--ctorigdstport`), because Docker may rewrite it to a different port inside the container.
 
 Save the following as `/etc/systemd/system/tun-nrf24.service`. It creates the interface at boot, owned by `arduino`, with IPv6 off, and then loads the firewall. It starts after Docker, because the `DOCKER-USER` chain only exists once Docker has created it. Stopping it removes every rule the script added, so restarting it doesn't leave duplicate rules behind.
 
@@ -77,9 +82,11 @@ ExecStart=/usr/sbin/ip addr add 10.1.3.1/24 dev tun_nrf24
 ExecStart=/usr/sbin/ip link set tun_nrf24 up
 ExecStart=/usr/local/sbin/rf24-firewall.sh
 ExecStop=-/usr/sbin/iptables -D INPUT -i tun_nrf24 -j RF24-IN
-ExecStop=-/usr/sbin/iptables -D DOCKER-USER -i tun_nrf24 -j ACCEPT
+ExecStop=-/usr/sbin/iptables -D DOCKER-USER -i tun_nrf24 -j RF24-FWD
 ExecStop=-/usr/sbin/iptables -F RF24-IN
 ExecStop=-/usr/sbin/iptables -X RF24-IN
+ExecStop=-/usr/sbin/iptables -F RF24-FWD
+ExecStop=-/usr/sbin/iptables -X RF24-FWD
 ExecStop=-/usr/sbin/ip link delete tun_nrf24
 
 [Install]
@@ -95,9 +102,9 @@ sudo systemctl enable --now tun-nrf24.service
 
 To change the rules, edit `rf24-firewall.sh`. Then run `sudo systemctl restart tun-nrf24` and restart the gateway (step 3):
 
-- **Allow MQTT from one node only:** add `-s 10.1.3.<nodeID>` to the port 1883 rule.
-- **Block ping to the board:** remove the `icmp` line.
-- **Check what the rules match:** `sudo iptables -L RF24-IN -v -n` shows the counters.
+- **Allow MQTT from one node only:** add `-s 10.1.3.<nodeID>` to both port 1883 rules.
+- **Allow nodes to ping the board:** add `/usr/sbin/iptables -A RF24-IN -p icmp -j ACCEPT` before the `RF24-IN` `DROP` line.
+- **Check what the rules match:** `sudo iptables -L RF24-IN -v -n` and `sudo iptables -L RF24-FWD -v -n` show the counters.
 
 Don't clear the firewall with a bare `iptables -F`: it also removes Docker's rules.
 
