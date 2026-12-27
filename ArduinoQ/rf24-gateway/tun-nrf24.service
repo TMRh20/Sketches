@@ -1,0 +1,19 @@
+[Unit]
+Description=MQTT-only firewall for the RF24 gateway
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/rf24-firewall.sh
+ExecStop=-/usr/sbin/iptables -D INPUT -i tun_nrf24 -j RF24-IN
+ExecStop=-/usr/sbin/iptables -D DOCKER-USER -i tun_nrf24 -j RF24-FWD
+ExecStop=-/usr/sbin/iptables -D DOCKER-USER -i wlp3s0 -o tun_nrf24 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+ExecStop=-/usr/sbin/iptables -F RF24-IN
+ExecStop=-/usr/sbin/iptables -X RF24-IN
+ExecStop=-/usr/sbin/iptables -F RF24-FWD
+ExecStop=-/usr/sbin/iptables -X RF24-FWD
+
+[Install]
+WantedBy=multi-user.target
