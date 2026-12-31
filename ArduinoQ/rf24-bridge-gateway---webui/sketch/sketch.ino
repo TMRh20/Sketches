@@ -56,6 +56,21 @@ uint32_t userPacketsRx = 0;
 float rxRate = 0;  // KB/s
 float txRate = 0;
 
+// Radio settings as last read back by checkRadio() from loop(), every
+// RADIO_CHECK_INTERVAL ms, so the status handler never touches the radio
+const uint32_t RADIO_CHECK_INTERVAL = 1000;
+uint32_t lastRadioCheck = 0;
+uint8_t radioChannel = 0;
+rf24_datarate_e radioDataRate = RF24_1MBPS;
+uint8_t radioPALevel = 0;
+
+void checkRadio() {
+  lastRadioCheck = millis();
+  radioChannel = radio.getChannel();
+  radioDataRate = radio.getDataRate();
+  radioPALevel = radio.getPALevel();
+}
+
 void printStats() {
   uint32_t now = millis();
   float secs = (now - lastStats) / 1000.0;
@@ -184,9 +199,9 @@ bool rf24Alive() {
 // chip is 1 when the radio reads back the channel, data rate and PA level
 // setup() gave it, which a missing or unpowered radio cannot do.
 String buildStatus() {
-  uint8_t channel = radio.getChannel();
-  rf24_datarate_e rate = radio.getDataRate();
-  uint8_t pa = radio.getPALevel();
+  uint8_t channel = radioChannel;
+  rf24_datarate_e rate = radioDataRate;
+  uint8_t pa = radioPALevel;
   bool online = channel == RADIO_CHANNEL && rate == RADIO_DATA_RATE && pa == RADIO_PA_LEVEL;
   const uint32_t values[] = {
     millis() / 1000, online, channel, (uint32_t)rate, pa,
@@ -235,7 +250,7 @@ void setup() {
   Serial.begin(115200);
 
   radio.begin();
-  radio.setPALevel(RADIO_PA_LEVEL, 1);
+  radio.setPALevel(RADIO_PA_LEVEL, 0);
   mesh.setNodeID(0);
   if (!mesh.begin(RADIO_CHANNEL, RADIO_DATA_RATE)) {
     Serial.println("RF24: radio not responding, check wiring");
@@ -250,6 +265,8 @@ void setup() {
   Bridge.provide_safe("rf24t", rf24TxPart);
   Bridge.provide("rf24_alive", rf24Alive);
   Bridge.provide_safe("rf24_status", rf24Status);
+
+  checkRadio();
 }
 
 void loop() {
@@ -292,5 +309,8 @@ void loop() {
   }
   if (millis() - lastStats >= STATS_INTERVAL) {
     printStats();
+  }
+  if (millis() - lastRadioCheck >= RADIO_CHECK_INTERVAL) {
+    checkRadio();
   }
 }
