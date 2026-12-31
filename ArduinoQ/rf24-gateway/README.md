@@ -10,7 +10,7 @@ An easier, alternative method of running the radio from the MCU and feeding raw 
 |---|---|---|
 | `rf24_spidev_overlay.py` | (run in place) | Adds `/dev/spidev0.0` to the boot device tree (step 1) |
 | `90-spidev.rules` | `/etc/udev/rules.d/` | `/dev/spidev*` → group `spi` (step 2) |
-| `rf24-firewall.sh` | `/usr/local/sbin/` | iptables rules for `tun_nrf24` (step 8) |
+| `rf24-firewall.sh` | `/usr/local/sbin/` | iptables/ip6tables rules for `tun_nrf24` (step 8) |
 | `tun-nrf24.service` | `/etc/systemd/system/` | Loads the firewall at boot (step 8) |
 
 The installer already creates `rf24gateway.service`, `/etc/rf24gateway/rf24gateway.conf`, the `rf24gateway` user (sysusers.d, with groups `spi` and `gpio`) and `rf24gateway-ui`.
@@ -125,7 +125,7 @@ systemctl status rf24gateway     # should stay "active (running)"
 
 ## 8. Firewall
 
-`rf24gatewayd` creates `tun_nrf24` itself, so `tun-nrf24.service` only loads the firewall. `rf24-firewall.sh` removes its old rules first, so rerunning it doesn't add duplicates. Set `LAN_IF` in it if the board isn't on `wlp3s0`.
+`rf24gatewayd` creates `tun_nrf24` itself, so `tun-nrf24.service` only loads the firewall. `rf24-firewall.sh` removes its old rules first, so rerunning it doesn't add duplicates. Set `LAN_IF` in it if the board isn't on `wlp3s0`. It reads the broker address from `ip` in `/etc/rf24gateway/rf24gateway.conf`, and fails if there isn't one.
 
 ```sh
 sudo install -m 755 rf24-firewall.sh /usr/local/sbin/
@@ -137,10 +137,27 @@ sudo systemctl restart tun-nrf24     # after editing the rules
 
 What it allows. Docker sets the `FORWARD` policy to `DROP`.
 
-- Mesh → board (`RF24-IN`, from `INPUT -i tun_nrf24`): established traffic and MQTT 1883. Everything else is dropped.
-- Mesh → elsewhere (`RF24-FWD`, from `DOCKER-USER -i tun_nrf24`): established traffic and MQTT 1883. DNS (UDP 53) is commented out; enable it if nodes resolve names through an outside server, since nothing answers DNS on the gateway IP.
+- Mesh → board (`RF24-IN`, from `INPUT -i tun_nrf24`): established traffic, and MQTT (TCP 1883) to the gateway's own address only. Everything else is dropped.
+- Mesh → elsewhere (`RF24-FWD`, from `DOCKER-USER -i tun_nrf24`): established traffic, and MQTT to the gateway's address when the broker is a container publishing port 1883 (Docker DNATs that, so it's forwarded, not `INPUT`). Nodes can't open connections to the LAN or the internet. To use a broker elsewhere, add `-p tcp -m conntrack --ctorigdst <broker IP> --ctorigdstport 1883 -j ACCEPT` above the DROP. DNS (UDP 53) is commented out; enable it if nodes resolve names through an outside server, since nothing answers DNS on the gateway IP.
 - Replies back to the mesh: `DOCKER-USER -i $LAN_IF -o tun_nrf24 RELATED,ESTABLISHED ACCEPT`. Replies arrive on the LAN interface, so they never go through `RF24-FWD`.
+- IPv6 from the mesh: dropped (`ip6tables` `INPUT` and `FORWARD -i tun_nrf24`). The mesh is IPv4-only, but `tun_nrf24` still gets a `fe80::` address, and without these rules IPv6 isn't filtered at all.
 - Mesh traffic leaves with `10.1.3.x` source addresses, so outside servers can only answer if the network knows the way back. Either add NAT (below), or add a route on the LAN router: `10.1.3.0/24 via <board IP>`. With a router route and a server on the same LAN, the path is asymmetric, so add the route on the server too.
+
+### Disabling IPv6 board-wide (optional)
+
+Nothing here needs IPv6: interfaces only have `fe80::` link-local addresses, plus `::1` on loopback. To turn it off and keep it off across reboots:
+
+```sh
+printf 'net.ipv6.conf.all.disable_ipv6 = 1\nnet.ipv6.conf.default.disable_ipv6 = 1\n' | sudo tee /etc/sysctl.d/90-disable-ipv6.conf
+sudo sysctl --system
+ip -6 addr     # should print nothing
+```
+
+- `all` covers the interfaces that exist now, including loopback. `default` covers interfaces created later: `tun_nrf24`, which `rf24gatewayd` recreates, and Docker's bridges.
+- NetworkManager can turn IPv6 back on when Wi-Fi reconnects. If `wlp3s0` gets an `fe80::` address again: `sudo nmcli connection modify "<wifi name>" ipv6.method disabled` (find the name with `nmcli -t -f NAME,DEVICE connection show --active`).
+- SSH keeps working: it listens on `[::]`, which also accepts IPv4. CUPS loses its `::1` socket and keeps its IPv4 one. `localhost` in `/etc/hosts` also maps to `::1`. Most programs fall back to 127.0.0.1, but one that insists on `::1` will fail to connect.
+- Keep the firewall's IPv6 drop rules anyway. They still protect the mesh if IPv6 is ever turned back on.
+- Undo: `sudo rm /etc/sysctl.d/90-disable-ipv6.conf`, then reboot.
 
 ### NAT (if the LAN router has no route to the mesh)
 
@@ -176,6 +193,8 @@ sudo iptables -I RF24-FWD 3 -p tcp -m conntrack --ctorigdstport 80 -j ACCEPT
 ```
 
 A restart of `tun-nrf24` drops temporary rules. To keep a rule, add it to `rf24-firewall.sh`, above its chain's DROP.
+
+**MQTT broker:** Mosquitto must listen on the gateway address, e.g. `listener 1883 10.1.3.1` in `/etc/mosquitto/conf.d/rf24.conf`, matching `ip` in `rf24gateway.conf`. If the two differ, Mosquitto can't bind and restart-loops, and nothing answers on 1883. After changing `ip`, update the listener and run `sudo systemctl restart rf24gateway tun-nrf24 mosquitto`.
 
 `ufw` and `nftables` are installed but not enabled.
 

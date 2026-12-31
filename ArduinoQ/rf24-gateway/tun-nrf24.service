@@ -14,6 +14,8 @@ ExecStop=-/usr/sbin/iptables -F RF24-IN
 ExecStop=-/usr/sbin/iptables -X RF24-IN
 ExecStop=-/usr/sbin/iptables -F RF24-FWD
 ExecStop=-/usr/sbin/iptables -X RF24-FWD
+ExecStop=-/usr/sbin/ip6tables -D INPUT -i tun_nrf24 -j DROP
+ExecStop=-/usr/sbin/ip6tables -D FORWARD -i tun_nrf24 -j DROP
 
 [Install]
 WantedBy=multi-user.target
